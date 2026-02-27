@@ -5,9 +5,11 @@ import os
 import re
 import pandas as pd
 
-
 def parse_jpg_filename(filename):
-    """Extrai a placa e o objeto datetime do nome do JPG, se o padrão existir."""
+    """
+    Extrai a placa e o objeto datetime do nome do JPG.
+    Exemplo esperado: ...-ABC1234-20251207T033603.jpg
+    """
     match = re.search(r"-([A-Z0-9]{7})-(\d{8}T\d{6})", filename)
     if match:
         plate = match.group(1)
@@ -19,136 +21,177 @@ def parse_jpg_filename(filename):
             return {"plate": plate, "timestamp": timestamp, "filename": filename}
     return None
 
-
 def gerar_relatorio_inicial(pasta_selecionada):
-    """Fase 1: Gera a planilha Excel com lógica de busca de JPG aprimorada."""
-    print("FASE 1: Gerando novo relatório inicial.")
+    """
+    Gera Excel formatado especificamente:
+    - coordplaca: (X,Y)
+    - Confiabilidade: 99.99% (com ponto)
+    - Estacionamento: Identificado pela pasta
+    """
+    print("FASE 1: Iniciando varredura e limpeza...")
     caminho_saida_excel = os.path.join(pasta_selecionada, NOME_ARQUIVO_EXCEL)
 
-    todos_jpgs = [
-        f
-        for f in os.listdir(pasta_selecionada)
-        if f.lower().endswith((".jpg", ".jpeg"))
-    ]
-    jpgs_parseados = [
-        parsed for f in todos_jpgs if (parsed := parse_jpg_filename(f)) is not None
-    ]
-
-    dados_compilados = []
-    arquivos_json_na_pasta = [
-        f for f in os.listdir(pasta_selecionada) if f.lower().endswith("_json.txt")
-    ]
-
-    if not arquivos_json_na_pasta:
-        messagebox.showerror("Erro", "Nenhum arquivo '_json.txt' encontrado na pasta.")
+    if not os.path.exists(pasta_selecionada):
+        messagebox.showerror("Erro", "Pasta selecionada não encontrada.")
         return None
 
-    count_ideal = 0
-    count_fallback = 0
+    # Nome do estacionamento baseado na pasta base
+    nome_estacionamento = os.path.basename(pasta_selecionada)
 
-    for nome_arquivo_json in arquivos_json_na_pasta:
+    # =========================================================================
+    # ETAPA 1: FAXINA POR NOME (Remove arquivos inúteis)
+    # =========================================================================
+    todos_arquivos = os.listdir(pasta_selecionada)
+    count_deleted = 0
+    for arq in todos_arquivos:
+        if "NOPLATE" in arq.upper():
+            try:
+                os.remove(os.path.join(pasta_selecionada, arq))
+                count_deleted += 1
+            except Exception: pass
+    
+    if count_deleted > 0:
+        todos_arquivos = os.listdir(pasta_selecionada)
+    
+    # =========================================================================
+    # ETAPA 2: PROCESSAMENTO
+    # =========================================================================
+    todos_jpgs = [f for f in todos_arquivos if f.lower().endswith((".jpg", ".jpeg"))]
+    arquivos_json = [f for f in todos_arquivos if f.lower().endswith("_json.txt")]
+
+    print(f"-> [ETAPA 2] Processando {len(arquivos_json)} JSONs...")
+
+    # Indexação de JPGs por placa para busca rápida
+    jpgs_indexados = {}
+    for f in todos_jpgs:
+        parsed = parse_jpg_filename(f)
+        if parsed:
+            p = parsed["plate"]
+            if p not in jpgs_indexados: jpgs_indexados[p] = []
+            jpgs_indexados[p].append(parsed)
+
+    dados_compilados = []
+    
+    for i, nome_json in enumerate(arquivos_json):
+        if i % 100 == 0: print(f"   Processando {i}/{len(arquivos_json)}...")
+
+        caminho_json = os.path.join(pasta_selecionada, nome_json)
         try:
-            with open(
-                os.path.join(pasta_selecionada, nome_arquivo_json),
-                "r",
-                encoding="utf-8",
-            ) as f:
+            with open(caminho_json, "r", encoding="utf-8") as f:
                 data = json.load(f)
 
             placa_lida = data.get("plate", data.get("placa", "N/A")).strip()
-            data_evento = pd.to_datetime(
-                data.get("start", ""), format="%Y%m%dT%H%M%S", errors="coerce"
-            )
+            
+            # Limpeza NOPLATE (Conteúdo interno)
+            if placa_lida.upper() == "NOPLATE":
+                try:
+                    os.remove(caminho_json)
+                    nome_base = nome_json.replace("_json.txt", "")
+                    for ext in [".jpg", ".jpeg"]:
+                        p_jpg = os.path.join(pasta_selecionada, nome_base + ext)
+                        if os.path.exists(p_jpg): os.remove(p_jpg)
+                except: pass
+                continue 
 
+            # Identificação de Data e Câmera
+            data_evento = pd.to_datetime(data.get("start", ""), format="%Y%m%dT%H%M%S", errors="coerce")
+            lane_json = str(data.get("Lane", "N/A"))
+            
             imagem_encontrada = "Nenhuma"
-
-            if pd.notna(data_evento) and len(placa_lida) == 7:
-                inicio_janela = data_evento - pd.Timedelta(minutes=TOLERANCIA_MINUTOS)
-                fim_janela = data_evento + pd.Timedelta(minutes=TOLERANCIA_MINUTOS)
-                for jpg_info in jpgs_parseados:
-                    if (
-                        jpg_info["plate"] == placa_lida
-                        and inicio_janela <= jpg_info["timestamp"] <= fim_janela
-                    ):
-                        imagem_encontrada = jpg_info["filename"]
-                        count_ideal += 1
+            
+            # 1. Busca pelo nome indicado no campo "image" do JSON (Prioridade)
+            raw_image_name = data.get("image", "")
+            if raw_image_name:
+                nome_base_img = os.path.splitext(os.path.basename(raw_image_name))[0].lower()
+                for j in todos_jpgs:
+                    if j.lower().startswith(nome_base_img):
+                        # Validação de Câmera para evitar match errado Entrada/Saída
+                        if lane_json != "N/A" and lane_json.lower() not in j.lower():
+                            continue
+                        imagem_encontrada = j
                         break
 
-            if imagem_encontrada == "Nenhuma":
-                base_name = nome_arquivo_json.replace("_json.txt", "").lower()
-                for jpg_file in todos_jpgs:
-                    if jpg_file.lower().startswith(base_name):
-                        imagem_encontrada = jpg_file
-                        count_fallback += 1
+            # 2. Busca por Indexação (Placa + Janela de Tempo) caso a busca por nome falhe
+            if imagem_encontrada == "Nenhuma" and pd.notna(data_evento):
+                candidatos = jpgs_indexados.get(placa_lida, [])
+                inicio = data_evento - pd.Timedelta(minutes=TOLERANCIA_MINUTOS)
+                fim = data_evento + pd.Timedelta(minutes=TOLERANCIA_MINUTOS)
+                for cand in candidatos:
+                    if inicio <= cand["timestamp"] <= fim:
+                        if lane_json != "N/A" and lane_json.lower() not in cand["filename"].lower():
+                            continue
+                        imagem_encontrada = cand["filename"]
                         break
 
-            dados_compilados.append(
-                {
-                    "Câmera": data.get("Lane", "N/A"),
-                    "Data e Hora": (
-                        data_evento.strftime("%d/%m/%Y %H:%M:%S")
-                        if pd.notna(data_evento)
-                        else ""
-                    ),
-                    "Placa Lida (JSON)": placa_lida,
-                    "Placa Verificada (Manual)": "",
-                    "Acurácia": "",
-                    "Confiabilidade Total": (
-                        f"{data.get('hiConf', 0.0):.2f}%"
-                        if isinstance(data.get("hiConf"), float)
-                        else data.get("hiConf", 0.0)
-                    ),
-                    "Confiabilidade Letra a Letra": str(data.get("carConf", "N/A")),
-                    "H (Altura)": data.get("height", "N/A"),
-                    "Coordenada Sup. Dir.": (
-                        f"({p[2]}, {p[1]})"
-                        if len(p := data.get("platePos", [])) == 4
-                        else "N/A"
-                    ),
-                    "Arquivo JSON": nome_arquivo_json,
-                    "Arquivo JPG Encontrado": imagem_encontrada,
-                }
-            )
+            # REGRA: Se não achou imagem, o registro não entra no relatório
+            if imagem_encontrada == "Nenhuma": continue 
+
+            # --- FORMATAÇÃO DE DADOS ---
+            
+            # 1. coordplaca: Formato (X,Y) - Chave em minúsculas para o config.py
+            raw_pos = data.get("platePos", [])
+            coord_str = "(0,0)"
+            if isinstance(raw_pos, list) and len(raw_pos) >= 4:
+                coord_str = f"({raw_pos[2]},{raw_pos[3]})"
+
+            # 2. ConfiabilidadeTotal: 99.99%
+            try: 
+                conf_float = float(data.get("hiConf", 0.0))
+                conf_str = f"{conf_float:.2f}%"
+            except: 
+                conf_str = "0.00%"
+
+            # 3. Altura (H)
+            try: altura = int(data.get("height", 0))
+            except: altura = 0
+
+            dados_compilados.append({
+                "Estacionamento": nome_estacionamento,
+                "Camera": lane_json,
+                "DataHora": (data_evento.strftime("%d/%m/%Y %H:%M:%S") if pd.notna(data_evento) else ""),
+                "PlacaLida": placa_lida,
+                "PlacaVista": "", 
+                "ConfiabilidadeTotal": conf_str,
+                "Semelhanca": "", 
+                "H": altura,
+                "CarConf": str(data.get("carConf", "N/A")),
+                "coordplaca": coord_str,
+                "JSON": nome_json,
+                "JPG": imagem_encontrada,
+            })
+
         except Exception as e:
-            print(f"⚠️ AVISO: Ignorando arquivo '{nome_arquivo_json}' por erro: {e}")
+            print(f"⚠️ Erro em '{nome_json}': {e}")
+            continue
 
-    print("-" * 30)
-    print("Resumo da busca por JPGs:")
-    print(f"Correspondências pela busca ideal (Placa+Data): {count_ideal}")
-    print(f"Correspondências pela busca alternativa (Nome): {count_fallback}")
-    print(
-        f"Total de JSONs sem JPG correspondente: {len(arquivos_json_na_pasta) - (count_ideal + count_fallback)}"
-    )
-    print("-" * 30)
-
+    # =========================================================================
+    # ETAPA 3: SALVAR EXCEL
+    # =========================================================================
     if not dados_compilados:
-        messagebox.showerror(
-            "Erro", "Nenhum dado foi compilado. Verifique os arquivos JSON."
-        )
+        messagebox.showwarning("Aviso", "Nenhum par JSON/JPG válido encontrado.")
         return None
 
     df = pd.DataFrame(dados_compilados)
-    df_final = df.reindex(columns=COLUNAS_RELATORIO).copy()
-    df_final["Arquivo JPG Encontrado (Link)"] = [
-        f'=HYPERLINK("{f}", "Abrir JPG")' if f != "Nenhuma" else "Nenhuma"
-        for f in df["Arquivo JPG Encontrado"]
-    ]
-    df_final["Arquivo JSON (Link)"] = [
-        f'=HYPERLINK("{f}", "Abrir JSON")' for f in df["Arquivo JSON"]
-    ]
+
+    # LÓGICA DE ORDENAÇÃO
+    df['temp_date'] = pd.to_datetime(df['DataHora'], format="%d/%m/%Y %H:%M:%S", errors='coerce')
+    df = df.sort_values(by=["Camera", "temp_date"], ascending=[True, True])
+    df = df.drop(columns=['temp_date'])
+
+    # Garantir colunas na ordem do CONFIG
+    for col in COLUNAS_RELATORIO:
+        if col not in df.columns: df[col] = ""
+    
+    df_final = df[COLUNAS_RELATORIO].copy()
+
+    # Links para abertura direta
+    df_final["Arquivo JPG Encontrado (Link)"] = [f'=HYPERLINK("{x}", "Abrir JPG")' for x in df_final["JPG"]]
+    df_final["Arquivo JSON (Link)"] = [f'=HYPERLINK("{x}", "Abrir JSON")' for x in df_final["JSON"]]
 
     try:
-        df_final.to_excel(
-            caminho_saida_excel, index=False, sheet_name=NOME_DA_ABA, engine="openpyxl"
-        )
-        print(f"✅ SUCESSO! Novo relatório salvo em: {caminho_saida_excel}")
+        df_final.to_excel(caminho_saida_excel, index=False, sheet_name=NOME_DA_ABA, engine="openpyxl")
+        print(f"✅ RELATÓRIO GERADO COM COORDENADAS: {caminho_saida_excel}")
         return caminho_saida_excel
     except Exception as e:
-        messagebox.showerror(
-            "Erro ao Salvar",
-            f"Não foi possível salvar o Excel. Verifique se o arquivo não está aberto.\nDetalhe: {e}",
-        )
+        messagebox.showerror("Erro", f"Feche o arquivo Excel antes de gerar!\n{e}")
         return None
-
-
-
